@@ -188,11 +188,11 @@ struct ChromeExtensionView: View {
         case .missingRequiredFolders:
             Spacer()
             ContentUnavailableView {
-                Label("Create the required folder", systemImage: "folder.badge.plus")
+                Label("Set up managed folders", systemImage: "folder.badge.plus")
             } description: {
                 Text(missingFoldersDescription)
             } actions: {
-                Text("Add it anywhere in Chrome's bookmarks, then press Send Bookmarks again.")
+                Text("Create the missing folders anywhere in Chrome's bookmarks, then press Send Bookmarks again.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -241,7 +241,7 @@ struct ChromeExtensionView: View {
             .sorted { $0.rawValue < $1.rawValue }
             .map { "“\($0.rawValue)”" }
             .joined(separator: " and ")
-        return "Maruko needs a folder named \(names) somewhere in your Chrome bookmarks to curate."
+        return "Missing Chrome bookmark folders: \(names)."
     }
 
     private func banner(

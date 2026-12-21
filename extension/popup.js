@@ -3,7 +3,7 @@
 // applying them via chrome.bookmarks. If the popup closes mid-flow, the
 // session id persists in storage and reopening the popup resumes.
 
-const HISTORY_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+const HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const POLL_INTERVAL_MS = 1500;
 const BOOKMARK_API_TIMEOUT_MS = 15000;
 
@@ -131,35 +131,115 @@ async function savePairing() {
 
 // --- Send -------------------------------------------------------------
 
+// Match URLNormalizer's host, default port, fragment, slash and query rules.
+// Keep the raw variant for getVisits. Swift merges variants by calendar day.
+function bookmarkKey(raw) {
+  try {
+    const url = new URL(raw);
+    url.hash = "";
+    if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
+      url.pathname = url.pathname.slice(0, -1);
+    }
+    const query = new URLSearchParams(url.search.slice(1).replaceAll("+", "%2B"));
+    url.search = "";
+    return JSON.stringify([url.href, [...query].sort((a, b) =>
+      a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1)]);
+  } catch {
+    return raw;
+  }
+}
+
+function midnight(timestamp) {
+  const date = new Date(timestamp);
+  return date.setHours(0, 0, 0, 0);
+}
+
+async function collectHistory(tree, now) {
+  const keys = new Set();
+  function walk(node) {
+    if (node.unmodifiable === "managed" || node.folderType === "managed") return;
+    if (node.url) keys.add(bookmarkKey(node.url));
+    node.children?.forEach(walk);
+  }
+  tree.forEach(walk);
+
+  const candidates = new Map();
+  const maxResults = 10000;
+  // Subdivide saturated intervals. Overlap at boundaries is harmless.
+  async function search(startTime, endTime) {
+    const items = await chromeCall("Search history", chrome.history.search,
+      { text: "", startTime, endTime, maxResults });
+    if (items.length >= maxResults) {
+      if (endTime - startTime <= 1) throw new Error("Incomplete history");
+      const middle = Math.floor((startTime + endTime) / 2);
+      await search(startTime, middle);
+      await search(middle, endTime);
+      return;
+    }
+    for (const { url, lastVisitTime } of items) {
+      if (!url || !Number.isFinite(lastVisitTime)) throw new Error("Incomplete history");
+      if (keys.has(bookmarkKey(url))) {
+        candidates.set(url, Math.max(lastVisitTime, candidates.get(url) ?? 0));
+      }
+    }
+  }
+  await search(now - HISTORY_WINDOW_MS, now + 1);
+  const start = new Date(midnight(now));
+  start.setDate(start.getDate() - 27);
+  const entries = candidates.entries();
+  const history = [];
+  async function worker() {
+    for (const [url, lastVisitTime] of entries) {
+      const days = new Set();
+      if (lastVisitTime >= start) {
+        const visits = await chromeCall("Read visits", chrome.history.getVisits, { url });
+        for (const { visitTime } of visits) {
+          if (!Number.isFinite(visitTime)) throw new Error("Incomplete visits");
+          if (visitTime >= start && visitTime <= now) days.add(midnight(visitTime));
+        }
+        if (!days.has(midnight(lastVisitTime))) throw new Error("Incomplete visits");
+      }
+      history.push({ url, lastVisitTime, activeDays: [...days] });
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, candidates.size) }, worker));
+  return history;
+}
+
 async function collectPayload() {
   const tree = await chrome.bookmarks.getTree();
-  const historyItems = await chrome.history.search({
-    text: "",
-    startTime: Date.now() - HISTORY_WINDOW_MS,
-    maxResults: 100000,
-  });
-  return {
-    browser: "chrome",
-    extensionVersion: chrome.runtime.getManifest().version,
-    tree,
-    history: historyItems
-      .filter((item) => item.url && item.lastVisitTime)
-      .map((item) => ({
-        url: item.url,
-        lastVisitTime: item.lastVisitTime,
-        visitCount: item.visitCount ?? 0,
-      })),
+  const collectedAt = Date.now();
+  const payload = {
+    browser: "chrome", extensionVersion: chrome.runtime.getManifest().version,
+    tree, collectedAt, history: [], historyComplete: false,
   };
+  try {
+    payload.history = await collectHistory(tree, collectedAt);
+    payload.historyComplete = true;
+  } catch {
+    // The app warns and skips both collections. Never infer inactivity.
+  }
+  return payload;
+}
+
+// Refuse stale plans and interrupted replays before deleting any copies.
+// Ignore volatile metadata such as dateLastUsed.
+async function treeDigest(tree) {
+  const json = JSON.stringify(tree, ["id", "title", "url", "children", "unmodifiable", "folderType"]);
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(bytes)).join(".");
 }
 
 async function sendBookmarks() {
   els.send.disabled = true;
   setStatus("Collecting bookmarks…");
   try {
+    const info = await api("GET", "/ping");
+    if (!info.managedCopies) throw new Error("Update Maruko before sending bookmarks.");
     const payload = await collectPayload();
     setStatus("Sending to Maruko…");
     const { sessionId } = await api("POST", "/session", payload);
-    await chrome.storage.local.set({ sessionId });
+    await chrome.storage.local.set({ sessionId, digest: await treeDigest(payload.tree) });
     startPolling(sessionId);
   } catch (error) {
     setStatus(error.message, "error");
@@ -212,14 +292,14 @@ async function poll(sessionId) {
       break;
     case "applied":
       stopPolling();
-      await chrome.storage.local.remove("sessionId");
+      await chrome.storage.local.remove(["sessionId", "digest"]);
       els.send.disabled = false;
       setStatus("Done. Bookmarks formatted.", "ok");
       break;
     case "failed":
     case "cancelled":
       stopPolling();
-      await chrome.storage.local.remove("sessionId");
+      await chrome.storage.local.remove(["sessionId", "digest"]);
       els.send.disabled = false;
       setStatus(status === "failed" ? "Maruko reported a failure." : "Cancelled in Maruko.", status === "failed" ? "error" : "");
       break;
@@ -231,9 +311,13 @@ async function applyAndReport(sessionId, ops) {
   els.send.disabled = true;
   els.keepOpen.hidden = false;
   try {
+    const { digest } = await chrome.storage.local.get("digest");
+    if (!digest || digest !== await treeDigest(await chrome.bookmarks.getTree())) {
+      throw new Error("Bookmarks changed since preview. Send bookmarks again.");
+    }
     const result = await applyOps(ops);
     await api("POST", `/session/${sessionId}/result`, result);
-    await chrome.storage.local.remove("sessionId");
+    await chrome.storage.local.remove(["sessionId", "digest"]);
     if (result.ok) {
       setStatus("Done. Bookmarks formatted.", "ok");
     } else {
@@ -243,7 +327,7 @@ async function applyAndReport(sessionId, ops) {
     const message = String(error.message || error);
     try {
       await api("POST", `/session/${sessionId}/result`, failureResult(message));
-      await chrome.storage.local.remove("sessionId");
+      await chrome.storage.local.remove(["sessionId", "digest"]);
     } catch {
       // Keep the session id so reopening the popup can try to report or apply again.
     }
@@ -257,8 +341,9 @@ async function applyAndReport(sessionId, ops) {
 
 async function applyOps(ops) {
   const errors = [];
-  const counts = { deleted: 0, retitled: 0, moved: 0 };
-  const total = ops.deletes.length + ops.retitles.length + ops.moves.length + ops.reorders.length;
+  const counts = { created: 0, deleted: 0, retitled: 0, moved: 0 };
+  const creates = ops.creates ?? [];
+  const total = creates.length + ops.deletes.length + ops.retitles.length + ops.moves.length + ops.reorders.length;
   let done = 0;
   const progress = () => setStatus(`Applying ${++done} of ${total}…`);
 
@@ -327,6 +412,16 @@ async function applyOps(ops) {
       }
     } catch (error) {
       errors.push({ op: "reorder", id: folderId, message: String(error.message || error) });
+    }
+    progress();
+  }
+
+  for (const create of creates) {
+    try {
+      await chromeCall("Create bookmark copy", chrome.bookmarks.create, create);
+      counts.created++;
+    } catch (error) {
+      errors.push({ op: "create", id: create.parentId, message: String(error.message || error) });
     }
     progress();
   }

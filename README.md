@@ -7,8 +7,19 @@ Maruko is a macOS app that cleans up your Chrome bookmarks. It works together wi
 ![Maruko Screenshot](docs/demo.png)
 
 - Removes duplicate bookmarks.
-- Curates a "Recent" folder of your most accessed bookmarks from the last 30 days, up to 20.
+- **Recent** shows up to 20 bookmarked URLs opened in the last 30 days, newest first.
+- **Routine** shows up to 20 regular destinations. It keeps your Chrome order and appends newcomers.
 - Previews every change and applies it only after you confirm.
 - Setup is a one-time pairing with the companion extension. See [Extension setup](docs/extension-setup.md).
 
 Requires macOS 26.0 or later and Apple Silicon.
+
+## Managed folders
+
+Create **Recent** and **Routine** anywhere in Chrome before formatting. Maruko uses the first matching folder for each name, checking the bookmarks bar first. It manages direct bookmarks and leaves subfolders in place.
+
+Bookmarks from any editable folder can appear in both lists. Maruko copies them and keeps your original organization. If an older version moved your only copy into Recent, Maruko moves it to Other Bookmarks when it leaves. Ordinary duplicate removal still applies outside these lists.
+
+Routine counts local calendar days over four rolling seven-day periods ending today. New entries need four days across at least two weeks and a visit in the last 14 days. Existing entries need two days and a visit within 21 days. Ranking weighs days (40%, capped at 14), weeks (30%), recency (20%, halving every seven days), and existing membership (10%). Leaving and returning resets placement.
+
+History stays local. If Chrome reports incomplete history, Maruko warns you and skips both lists. Review the preview before applying.

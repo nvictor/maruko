@@ -45,6 +45,7 @@ struct BookmarkTreeFormatterTests {
         recentChildren: [[String: Any]] = []
     ) -> [(rootKey: String, node: BookmarkNode)] {
         let bar = BookmarkNode(raw: rawFolder(id: "1", name: "Bookmarks Bar", children: [
+            rawFolder(id: "routine", name: "Routine", children: []),
             rawFolder(id: "n0", name: "Recent", children: recentChildren),
         ] + barChildren))!
         let other = BookmarkNode(raw: rawFolder(id: "2", name: "Other Bookmarks", children: otherChildren))!
@@ -148,7 +149,7 @@ struct BookmarkTreeFormatterTests {
     @Test func missingRequiredFoldersReportsRecentWhenAbsent() {
         let bar = BookmarkNode(raw: rawFolder(id: "1", name: "Bookmarks Bar", children: []))!
         let missing = BookmarkTreeFormatter.missingRequiredFolders(in: [(rootKey: "bookmark_bar", node: bar)])
-        #expect(missing == [.recent])
+        #expect(missing == [.recent, .routine])
     }
 
     @Test func missingRequiredFoldersEmptyWhenRecentExists() {
@@ -158,14 +159,14 @@ struct BookmarkTreeFormatterTests {
 
     // MARK: - curateTree: Recent
 
-    @Test func curateTreeCapsRecentAtTwentyByVisitCountThenRecency() throws {
+    @Test func curateTreeCapsRecentAtTwentyByRecency() throws {
         let now = Date()
         var raws: [[String: Any]] = []
         var visits: [String: RecentVisit] = [:]
         for i in 1...22 {
             let url = "https://item\(i).example.com/"
             raws.append(rawURL(id: "\(i)", name: "Item \(i)", url: url))
-            visits[url] = RecentVisit(lastVisitedAt: now.addingTimeInterval(Double(i)), visitCount: i)
+            visits[url] = RecentVisit(lastVisitedAt: now.addingTimeInterval(Double(i)), visitCount: 23 - i)
         }
         let trees = baseTrees(recentChildren: raws)
 
@@ -184,7 +185,7 @@ struct BookmarkTreeFormatterTests {
         #expect(otherRoot.children.map(\.title) == ["Item 1", "Item 2"])
     }
 
-    @Test func curateTreeOnlyPullsRecentCandidatesFromOtherBookmarks() {
+    @Test func curateTreeCopiesRecentCandidatesFromAllRoots() {
         let now = Date()
         let nestedOnBar = rawFolder(id: "nested-bar", name: "Nested", children: [
             rawURL(id: "innested-bar", name: "In Nested On Bar", url: "https://innestedbar.example.com/"),
@@ -211,12 +212,8 @@ struct BookmarkTreeFormatterTests {
 
         let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits)
 
-        // Only the two bookmarks reachable from "Other Bookmarks" qualify,
-        // even though the bar's are visited more recently. Nothing on the
-        // bar, loose or nested, is ever moved.
-        #expect(plan.recentAdditions.count == 2)
-        #expect(Set(plan.recentItems.compactMap(\.nodeID)) == ["inother", "innested-other"])
-
+        #expect(plan.recentAdditions.count == 4)
+        #expect(plan.recentItems.map(\.title) == ["In Nested On Bar", "On The Bar", "In Other", "In Nested In Other"])
         let bar = trees.first { $0.rootKey == "bookmark_bar" }!.node
         #expect(bar.children.contains { $0.raw["id"] as? String == "onbar" })
         #expect(bar.children.contains { $0.raw["id"] as? String == "nested-bar" })
@@ -224,7 +221,7 @@ struct BookmarkTreeFormatterTests {
 
     // MARK: - Subfolders inside Recent are untouched
 
-    @Test func curateTreeLeavesSubfoldersInsideRecentUntouched() {
+    @Test func curateTreeCopiesNestedURLsWithoutMovingSubfolders() {
         let nestedInRecent = rawFolder(id: "nested-recent", name: "Nested", children: [
             rawURL(id: "buried-recent", name: "Buried Recent", url: "https://buried.example.com/"),
         ])
@@ -233,12 +230,12 @@ struct BookmarkTreeFormatterTests {
 
         let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits)
 
-        #expect(plan.recentAdditions.isEmpty)
+        #expect(plan.recentAdditions.count == 1)
         #expect(plan.recentEvictions.isEmpty)
 
         let recentFolder = BookmarkTreeFormatter.findNamedFolder("Recent", in: trees)!
-        #expect(recentFolder.children.map { $0.raw["id"] as? String } == ["nested-recent"])
-        #expect(recentFolder.children.first?.children.map { $0.raw["id"] as? String } == ["buried-recent"])
+        #expect(recentFolder.children.last?.raw["id"] as? String == "nested-recent")
+        #expect(recentFolder.children.last?.children.map { $0.raw["id"] as? String } == ["buried-recent"])
     }
 
     @Test func curateTreeAppendsSubfoldersAfterURLChildrenInRecent() {
@@ -299,7 +296,7 @@ struct BookmarkTreeFormatterTests {
         #expect(plan.duplicates.count == 1)
         #expect(plan.recentItems.count == 1)
         #expect(plan.recentAdditions.count == 1)
-        #expect(plan.recentItems.first?.nodeID == "keep-item")
+        #expect(plan.recentItems.first?.nodeID == nil)
     }
 
     @Test func curateTreeIsIdempotent() {
@@ -389,5 +386,18 @@ struct BookmarkTreeFormatterTests {
         )
         #expect(!reorderOnlyPlan.isEmpty)
         #expect(reorderOnlyPlan.confirmationSummary.hasPrefix("Sorts Recent."))
+    }
+
+    @Test func recentBoundaryAndTie() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let trees = baseTrees(otherChildren: ["b", "a", "c"].map {
+            rawURL(id: $0, name: $0, url: "https://\($0).test/")
+        })
+        let boundary = now.addingTimeInterval(-30 * 86400)
+        let visits = visitMap(["https://b.test/": boundary, "https://a.test/": boundary,
+                               "https://c.test/": boundary.addingTimeInterval(-1)])
+        let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits, now: now)
+        #expect(plan.recentItems.map(\.title) == ["a", "b"])
+        #expect(plan.routineItems.isEmpty)
     }
 }

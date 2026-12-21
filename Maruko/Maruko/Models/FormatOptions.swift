@@ -7,14 +7,10 @@ nonisolated struct FormatOptions: Codable, Equatable, Sendable {
 
     static let `default` = FormatOptions()
 
-    /// How far back "most accessed" reaches, in days. Fixed, not user-editable.
+    /// How far back "Recent" reaches, in days. Fixed, not user-editable.
     static let recencyWindowDays = 30
     /// Maximum number of direct URL children kept in "Recent".
     static let maxRecentItems = 20
-
-    var recencyCutoff: Date {
-        Date().addingTimeInterval(-Double(Self.recencyWindowDays) * 24 * 60 * 60)
-    }
 
     private enum CodingKeys: String, CodingKey {
         case removeDuplicates

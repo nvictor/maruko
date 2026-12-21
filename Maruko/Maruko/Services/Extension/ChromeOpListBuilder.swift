@@ -1,9 +1,18 @@
 import Foundation
 
 /// The edit list the extension applies via chrome.bookmarks, in order:
-/// deletes, then retitles, then moves, then reorders. `orderedChildIds` is
+/// deletes, retitles, moves, reorders, then indexed creates. `orderedChildIds` is
 /// the complete desired child order of a folder *after* deletes and moves.
 nonisolated struct BookmarkOps: Codable, Equatable, Sendable {
+    struct Create: Codable, Equatable, Sendable {
+        let parentId: String
+        let index: Int
+        let title: String
+        let url: String
+    }
+
+    var creates: [Create] = []
+
     struct Retitle: Codable, Equatable, Sendable {
         let id: String
         let title: String
@@ -25,7 +34,7 @@ nonisolated struct BookmarkOps: Codable, Equatable, Sendable {
     var reorders: [Reorder] = []
 
     var isEmpty: Bool {
-        deletes.isEmpty && retitles.isEmpty && moves.isEmpty && reorders.isEmpty
+        creates.isEmpty && deletes.isEmpty && retitles.isEmpty && moves.isEmpty && reorders.isEmpty
     }
 }
 
@@ -38,17 +47,6 @@ extension BookmarkOps {
     }
 }
 
-/// Turns a formatted tree + its change plan into `BookmarkOps`. Deletes come
-/// straight from the plan's duplicate-removal records (which carry the
-/// chrome node id); moves come from the plan's Recent addition and eviction
-/// records; reorders are the one diff. A folder's final child ids against
-/// its original order minus the deleted ids. A folder that merely gained or
-/// lost children at the tail (e.g. Other Bookmarks after a Recent move)
-/// without any actual repositioning among what stayed doesn't get a reorder
-/// op. For a folder with thousands of children,
-/// emitting one anyway is enormously expensive for the extension to apply
-/// (it has to fetch and index-compare the whole child list) for a change
-/// that never needed repositioning in the first place.
 nonisolated enum ChromeOpListBuilder {
     static func makeOps(
         originalChildOrders: [String: [String]],
@@ -57,35 +55,30 @@ nonisolated enum ChromeOpListBuilder {
     ) -> BookmarkOps {
         var ops = BookmarkOps()
         ops.deletes = plan.duplicates.compactMap(\.nodeID)
-        // Title-rewriting was removed; `retitles` stays in the wire struct
-        // (always empty) so the extension, which reads it unconditionally,
-        // doesn't need to be reloaded for this change to take effect.
-        ops.retitles = []
-        ops.moves = (plan.recentAdditions + plan.recentEvictions).compactMap { move in
+        let evictions = plan.recentEvictions + plan.routineEvictions
+        ops.deletes += evictions.filter { $0.toFolderID == nil }.compactMap(\.nodeID)
+        ops.moves = evictions.compactMap { move in
             guard let id = move.nodeID, let toFolderId = move.toFolderID else { return nil }
             return BookmarkOps.Move(id: id, toFolderId: toFolderId)
         }
 
-        let deleted = Set(ops.deletes)
+        let destinations = Set((plan.recentAdditions + plan.routineAdditions).compactMap(\.toFolderID))
+        let removed = Set(ops.deletes + ops.moves.map(\.id))
+        let appended = Dictionary(grouping: ops.moves, by: \.toFolderId)
 
         func walk(_ node: BookmarkNode) {
             guard node.kind == .folder, let folderId = node.raw["id"] as? String else { return }
             let finalOrder = node.children.compactMap { $0.raw["id"] as? String }
-            let expected = (originalChildOrders[folderId] ?? []).filter { !deleted.contains($0) }
-
+            // Compare with Chrome after moves and deletes. New copies have
+            // no IDs yet and are inserted at their final indices last.
+            let expected = (originalChildOrders[folderId] ?? []).filter { !removed.contains($0) }
+                + (appended[folderId] ?? []).map(\.id)
             if finalOrder != expected {
-                // Restrict both sides to ids present in both. I.e. ignore
-                // anything that was only added or only removed. And compare
-                // just the relative order of what persisted. If that's
-                // unchanged, nothing actually needs repositioning.
-                let finalSet = Set(finalOrder)
-                let expectedSet = Set(expected)
-                let commonFinal = finalOrder.filter { expectedSet.contains($0) }
-                let commonExpected = expected.filter { finalSet.contains($0) }
-                if commonFinal != commonExpected {
-                    ops.reorders.append(
-                        BookmarkOps.Reorder(folderId: folderId, orderedChildIds: finalOrder)
-                    )
+                ops.reorders.append(.init(folderId: folderId, orderedChildIds: finalOrder))
+            }
+            for (index, child) in node.children.enumerated() where destinations.contains(folderId) && child.raw["id"] == nil {
+                if let url = child.url {
+                    ops.creates.append(.init(parentId: folderId, index: index, title: child.title, url: url))
                 }
             }
             for child in node.children {

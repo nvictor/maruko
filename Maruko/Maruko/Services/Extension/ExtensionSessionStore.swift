@@ -12,12 +12,28 @@ nonisolated struct ExtensionSessionPayload: Codable, Sendable {
         /// visits to this URL. Optional so payloads from an older extension
         /// (or fixtures) still decode; treated as 0 when absent.
         let visitCount: Int?
+        var activeDays: [Double]? = nil
     }
 
     let browser: String?
     let extensionVersion: String?
     let tree: [ChromeBookmarkNode]
-    let history: [HistoryVisit]
+    let history: [HistoryVisit]?
+
+    var historyComplete: Bool? = nil
+    var collectedAt: Double? = nil
+
+    var hasCompleteHistory: Bool {
+        guard historyComplete == true, let history, let collectedAt else { return false }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date(timeIntervalSince1970: collectedAt / 1000))
+        guard let start = calendar.date(byAdding: .day, value: 1 - Routine.window, to: today) else { return false }
+        return history.allSatisfy { item in
+            guard let days = item.activeDays, item.lastVisitTime <= collectedAt else { return false }
+            let last = Date(timeIntervalSince1970: item.lastVisitTime / 1000)
+            return last < start || days.contains { calendar.isDate(Date(timeIntervalSince1970: $0 / 1000), inSameDayAs: last) }
+        }
+    }
 }
 
 /// Body of `POST /session/{id}/result`.
@@ -26,6 +42,7 @@ nonisolated struct ExtensionApplyResult: Codable, Sendable {
         let deleted: Int
         let retitled: Int
         let moved: Int
+        var created: Int? = nil
     }
 
     struct OpError: Codable, Sendable {
@@ -172,6 +189,7 @@ nonisolated final class ExtensionSessionStore: @unchecked Sendable {
 
     private struct PingResponse: Encodable {
         let app = "maruko"
+        let managedCopies = true
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     }
 
@@ -267,13 +285,14 @@ nonisolated enum ExtensionHistoryMapper {
             let date = Date(timeIntervalSince1970: visit.lastVisitTime / 1000)
             guard date >= cutoff else { continue }
             let count = max(0, visit.visitCount ?? 0)
+            let days = Set((visit.activeDays ?? []).map { Date(timeIntervalSince1970: $0 / 1000) })
             if let existing = visits[normalized] {
                 visits[normalized] = RecentVisit(
                     lastVisitedAt: max(existing.lastVisitedAt, date),
-                    visitCount: existing.visitCount + count
+                    visitCount: existing.visitCount + count, activeDays: existing.activeDays.union(days)
                 )
             } else {
-                visits[normalized] = RecentVisit(lastVisitedAt: date, visitCount: count)
+                visits[normalized] = RecentVisit(lastVisitedAt: date, visitCount: count, activeDays: days)
             }
         }
         return visits

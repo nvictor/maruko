@@ -85,7 +85,7 @@ struct ChromeOpListBuilderTests {
             visits[url] = RecentVisit(lastVisitedAt: now.addingTimeInterval(Double(i)), visitCount: i)
         }
         let recent = chromeNode("10", "Recent", folderType: nil, children: recentChildren)
-        let bar = chromeNode("1", "Bookmarks Bar", folderType: "bookmarks-bar", children: [recent])
+        let bar = chromeNode("1", "Bookmarks Bar", folderType: "bookmarks-bar", children: [recent, chromeNode("11", "Routine", children: [])])
         let other = chromeNode("2", "Other Bookmarks", folderType: "other", children: [])
         let syntheticRoot = chromeNode("0", "", children: [bar, other])
 
@@ -137,7 +137,7 @@ struct ChromeOpListBuilderTests {
         }
 
         let recent = chromeNode("10", "Recent", children: recentChildren)
-        let bar = chromeNode("1", "Bookmarks Bar", folderType: "bookmarks-bar", children: [recent])
+        let bar = chromeNode("1", "Bookmarks Bar", folderType: "bookmarks-bar", children: [recent, chromeNode("11", "Routine", children: [])])
         let other = chromeNode("2", "Other Bookmarks", folderType: "other", children: otherChildren)
         let syntheticRoot = chromeNode("0", "", children: [bar, other])
 
@@ -157,5 +157,38 @@ struct ChromeOpListBuilderTests {
         // relative order (already alphabetical); gaining one appended child
         // at the tail doesn't reposition any of them.
         #expect(!ops.reorders.contains { $0.folderId == "2" })
+    }
+
+    @Test func managedCopiesAndLegacyRescue() throws {
+        let url = "https://example.org/"
+        let old = "https://old.test/"
+        let recent = chromeNode("10", "Recent", children: [
+            chromeNode("11", "Legacy", url: old),
+            chromeNode("12", "A", url: url),
+            chromeNode("13", "A copy", url: url + "#copy"),
+        ])
+        let routine = chromeNode("20", "Routine", children: [chromeNode("21", "Legacy", url: old)])
+        let bar = chromeNode("1", "Bar", children: [recent, routine, chromeNode("30", "Original", url: url)])
+        let other = chromeNode("2", "Other", children: [chromeNode("31", "Duplicate", url: url)])
+        let tree = [chromeNode("0", "", children: [bar, other])]
+        let roots = try ChromeBookmarkTreeAdapter.adapt(tree: tree)
+        let trees = roots.map { (rootKey: $0.rootKey, node: $0.node) }
+        let orders = ChromeBookmarkTreeAdapter.childOrders(tree: tree)
+        let skipped = BookmarkTreeFormatter.curateTree(trees: trees, options: .init(removeDuplicates: false), historyComplete: false)
+        #expect(skipped.warning != nil)
+        #expect(ChromeOpListBuilder.makeOps(originalChildOrders: orders, formattedTrees: roots, plan: skipped).isEmpty)
+
+        let now = Date()
+        let days = Set((0...10).map { Calendar.current.date(byAdding: .day, value: -$0, to: now)! })
+        let visits = [url: RecentVisit(lastVisitedAt: now, visitCount: 11, activeDays: days)]
+        let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits)
+        let ops = ChromeOpListBuilder.makeOps(originalChildOrders: orders, formattedTrees: roots, plan: plan)
+        #expect(ops.moves == [.init(id: "11", toFolderId: "2")])
+        #expect(ops.deletes == ["31", "13", "21"])
+        #expect(ops.creates == [.init(parentId: "20", index: 0, title: "Original", url: url)])
+        #expect(ops.reorders.isEmpty)
+        #expect(plan.recentItems.first?.nodeID == "12")
+        #expect(plan.routineItems.first?.reason.contains("11 days") == true)
+        #expect(BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits).isEmpty)
     }
 }

@@ -138,7 +138,11 @@ final class ExtensionFormatStore: ObservableObject {
             }
         case .sessionReceived(let sessionId, let payload, let rawBody):
             do {
-                try snapshotWriter.save(rawBody, browser: payload.browser ?? "chrome")
+                var snapshot = try JSONSerialization.jsonObject(with: rawBody) as? [String: Any] ?? [:]
+                snapshot.removeValue(forKey: "history")
+                snapshot.removeValue(forKey: "historyComplete")
+                snapshot.removeValue(forKey: "collectedAt")
+                try snapshotWriter.save(JSONSerialization.data(withJSONObject: snapshot), browser: payload.browser ?? "chrome")
             } catch {
                 logger.error("Snapshot failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -151,7 +155,7 @@ final class ExtensionFormatStore: ObservableObject {
     }
 
     private static func summary(for result: ExtensionApplyResult) -> String {
-        var text = "Removed \(result.counts.deleted) duplicates, moved \(result.counts.moved) bookmarks."
+        var text = "Removed \(result.counts.deleted) bookmarks, created \(result.counts.created ?? 0) copies, moved \(result.counts.moved) bookmarks."
         if !result.errors.isEmpty {
             text += " \(result.errors.count) operations failed. See the extension popup for details."
         }
@@ -175,9 +179,10 @@ final class ExtensionFormatStore: ObservableObject {
         let options = formatOptions
 
         let work = Task.detached(priority: .userInitiated) { () -> (FormatPlan, BookmarkOps) in
+            let now = payload.collectedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
             let recentVisits = ExtensionHistoryMapper.recentVisits(
-                history: payload.history,
-                cutoff: options.recencyCutoff
+                history: payload.history ?? [],
+                cutoff: now.addingTimeInterval(-Double(FormatOptions.recencyWindowDays) * 86400)
             )
 
             let rooted = try ChromeBookmarkTreeAdapter.adapt(tree: payload.tree)
@@ -190,7 +195,7 @@ final class ExtensionFormatStore: ObservableObject {
             let plan = BookmarkTreeFormatter.curateTree(
                 trees: trees,
                 recentVisits: recentVisits,
-                options: options
+                options: options, now: now, historyComplete: payload.hasCompleteHistory
             )
             let ops = ChromeOpListBuilder.makeOps(
                 originalChildOrders: originalOrders,

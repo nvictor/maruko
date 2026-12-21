@@ -9,6 +9,8 @@ struct FormatPlanListView: View {
     var body: some View {
         let duplicates = plan.duplicates(matching: filterText)
         let recentItems = plan.recentItems(matching: filterText)
+        let routineItems = plan.routineItems(matching: filterText)
+        let removals = plan.recentEvictions(matching: filterText) + plan.routineEvictions(matching: filterText)
         let isFiltering = !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         List {
@@ -18,13 +20,15 @@ struct FormatPlanListView: View {
                 if let lastFormattedAt {
                     LabeledContent("Last formatted", value: lastFormattedAt.formatted(date: .abbreviated, time: .shortened))
                 }
-                if plan.isEmpty {
+                if let warning = plan.warning {
+                    Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                } else if plan.isEmpty {
                     Label("Already clean. Nothing to change.", systemImage: "checkmark.seal")
                         .foregroundStyle(.green)
                 }
             }
 
-            if isFiltering, duplicates.isEmpty, recentItems.isEmpty, !plan.isEmpty {
+            if isFiltering, duplicates.isEmpty, recentItems.isEmpty, routineItems.isEmpty, removals.isEmpty, !plan.isEmpty {
                 ContentUnavailableView.search(text: filterText)
             }
 
@@ -54,6 +58,25 @@ struct FormatPlanListView: View {
                     }
                     ForEach(Array(recentItems.enumerated()), id: \.element.id) { index, item in
                         curatedItemRow(index: index, item: item)
+                    }
+                }
+            }
+
+            if !routineItems.isEmpty {
+                Section(sectionTitle("Routine", shown: routineItems.count, total: plan.routineItems.count, cap: Routine.limit)) {
+                    ForEach(Array(routineItems.enumerated()), id: \.element.id) { index, item in
+                        curatedItemRow(index: index, item: item)
+                    }
+                }
+            }
+
+            if !removals.isEmpty {
+                Section("Leaving Recent or Routine") {
+                    ForEach(removals) { move in
+                        VStack(alignment: .leading) {
+                            Text(move.title.isEmpty ? move.url : move.title)
+                            Text(move.reason).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
