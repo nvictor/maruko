@@ -185,7 +185,7 @@ struct BookmarkTreeFormatterTests {
         #expect(otherRoot.children.map(\.title) == ["Item 1", "Item 2"])
     }
 
-    @Test func curateTreeCopiesRecentCandidatesFromAllRoots() {
+    @Test func recentExcludesDirectBarBookmarksButIncludesNestedOnes() {
         let now = Date()
         let nestedOnBar = rawFolder(id: "nested-bar", name: "Nested", children: [
             rawURL(id: "innested-bar", name: "In Nested On Bar", url: "https://innestedbar.example.com/"),
@@ -212,8 +212,8 @@ struct BookmarkTreeFormatterTests {
 
         let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits)
 
-        #expect(plan.recentAdditions.count == 4)
-        #expect(plan.recentItems.map(\.title) == ["In Nested On Bar", "On The Bar", "In Other", "In Nested In Other"])
+        #expect(plan.recentAdditions.count == 3)
+        #expect(plan.recentItems.map(\.title) == ["In Nested On Bar", "In Other", "In Nested In Other"])
         let bar = trees.first { $0.rootKey == "bookmark_bar" }!.node
         #expect(bar.children.contains { $0.raw["id"] as? String == "onbar" })
         #expect(bar.children.contains { $0.raw["id"] as? String == "nested-bar" })

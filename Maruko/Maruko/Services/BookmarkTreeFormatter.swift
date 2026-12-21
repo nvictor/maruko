@@ -217,7 +217,10 @@ nonisolated enum BookmarkTreeFormatter {
         calendar: Calendar = .current,
         historyComplete: Bool = true
     ) -> FormatPlan {
-        let roots = trees.map(\.node)
+        // Give direct bar bookmarks priority even if Chrome sends Other first.
+        let bars = trees.filter { $0.rootKey == "bookmark_bar" }.map(\.node)
+        let roots = bars + trees.filter { $0.rootKey != "bookmark_bar" }.map(\.node)
+        let onBar = Set(bars.flatMap { $0.children.compactMap(\.normalizedURL) })
         let recent = findNamedFolder("Recent", in: trees)
         let routine = findNamedFolder("Routine", in: trees)
         let managed = [recent, routine].compactMap { $0 }
@@ -253,7 +256,9 @@ nonisolated enum BookmarkTreeFormatter {
         }
 
         let cutoff = now.addingTimeInterval(-Double(FormatOptions.recencyWindowDays) * 86400)
-        let visits = recentVisits.filter { sources[$0.key] != nil && $0.value.lastVisitedAt >= cutoff }
+        let visits = recentVisits.filter { key, visit in
+            !onBar.contains(key) && sources[key] != nil && visit.lastVisitedAt >= cutoff
+        }
         let latest = visits.sorted {
             if $0.value.lastVisitedAt != $1.value.lastVisitedAt { return $0.value.lastVisitedAt > $1.value.lastVisitedAt }
             return $0.key < $1.key
@@ -283,6 +288,8 @@ nonisolated enum BookmarkTreeFormatter {
                 let reason: String
                 if wanted.contains(key) {
                     reason = "Duplicate in \(target.title)"
+                } else if onBar.contains(key) {
+                    reason = "Already on the bookmarks bar"
                 } else if visits[key] == nil {
                     reason = "No visits in the last \(FormatOptions.recencyWindowDays) days"
                 } else {

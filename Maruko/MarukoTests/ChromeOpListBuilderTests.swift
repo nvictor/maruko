@@ -168,7 +168,8 @@ struct ChromeOpListBuilderTests {
             chromeNode("13", "A copy", url: url + "#copy"),
         ])
         let routine = chromeNode("20", "Routine", children: [chromeNode("21", "Legacy", url: old)])
-        let bar = chromeNode("1", "Bar", children: [recent, routine, chromeNode("30", "Original", url: url)])
+        let nested = chromeNode("29", "Work", children: [chromeNode("30", "Original", url: url)])
+        let bar = chromeNode("1", "Bar", children: [recent, routine, nested])
         let other = chromeNode("2", "Other", children: [chromeNode("31", "Duplicate", url: url)])
         let tree = [chromeNode("0", "", children: [bar, other])]
         let roots = try ChromeBookmarkTreeAdapter.adapt(tree: tree)
@@ -190,5 +191,52 @@ struct ChromeOpListBuilderTests {
         #expect(plan.recentItems.first?.nodeID == "12")
         #expect(plan.routineItems.first?.reason.contains("11 days") == true)
         #expect(BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits).isEmpty)
+    }
+
+    @Test func directBarURLsLeaveBothCollectionsBeforeRanking() throws {
+        let url = "https://example.org/work"
+        let direct = chromeNode("3", "Work", url: "https://EXAMPLE.org/work/#main")
+        let recent = chromeNode("4", "Recent", children: [chromeNode("5", "Copy", url: url)])
+        let routine = chromeNode("6", "Routine", children: [chromeNode("7", "Copy", url: url)])
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 10, hour: 12))!
+        let days = Set((0...10).map { Calendar.current.date(byAdding: .day, value: -$0, to: now)! })
+        var visits = [url: RecentVisit(lastVisitedAt: now, visitCount: 11, activeDays: days)]
+        let links = (1...20).map { index in
+            let key = "https://item\(index).test/"
+            visits[key] = RecentVisit(lastVisitedAt: now.addingTimeInterval(-60), visitCount: 10,
+                                      activeDays: days.subtracting([now]))
+            return chromeNode("link\(index)", "Link \(index)", url: key)
+        }
+        let folder = chromeNode("8", "Projects", children: links)
+        let bar = chromeNode("1", "Bar", children: [direct, recent, routine, folder])
+        let other = chromeNode("2", "Other", children: [chromeNode("9", "Duplicate", url: url)])
+        let tree = [chromeNode("0", "", children: [other, bar])]
+        let orders = ChromeBookmarkTreeAdapter.childOrders(tree: tree)
+        for dedupe in [false, true] {
+            let roots = try ChromeBookmarkTreeAdapter.adapt(tree: tree)
+            let trees = roots.map { (rootKey: $0.rootKey, node: $0.node) }
+            let options = FormatOptions(removeDuplicates: dedupe)
+            let plan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits, options: options, now: now)
+            let ops = ChromeOpListBuilder.makeOps(originalChildOrders: orders, formattedTrees: roots, plan: plan)
+            #expect(ops.deletes == (dedupe ? ["9", "5", "7"] : ["5", "7"]))
+            #expect(ops.moves.isEmpty)
+            #expect(ops.creates.count == 40)
+            for items in [plan.recentItems, plan.routineItems] {
+                #expect(Set(items.map(\.url)) == Set(links.compactMap(\.url)))
+            }
+            for removal in plan.recentEvictions + plan.routineEvictions {
+                #expect(removal.reason.contains("Already on the bookmarks bar"))
+            }
+            let repeatPlan = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: visits, options: options, now: now)
+            #expect(repeatPlan.isEmpty)
+
+            // Move the shortcut into Projects. Both lists can admit it again.
+            let barNode = try #require(roots.first { $0.rootKey == "bookmark_bar" }?.node)
+            let projects = try #require(barNode.children.last)
+            projects.children.append(barNode.children.removeFirst())
+            let returned = BookmarkTreeFormatter.curateTree(trees: trees, recentVisits: [url: visits[url]!], options: options, now: now)
+            #expect(returned.recentAdditions.count == 1)
+            #expect(returned.routineAdditions.count == 1)
+        }
     }
 }
