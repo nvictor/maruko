@@ -9,6 +9,8 @@ struct DuplicateRemoval: Identifiable, Sendable {
     /// The node's own id (`raw["id"]`). String in both the Bookmarks file
     /// and the chrome.bookmarks API, so the extension can target the node.
     var nodeID: String?
+    /// The copy that stays, so the review can offer to keep another one.
+    var keptNodeID: String?
 }
 
 struct FolderMove: Identifiable, Sendable {
@@ -66,59 +68,6 @@ struct FormatPlan: Sendable {
             && recentAdditions.isEmpty && recentEvictions.isEmpty && !recentReordered
             && !otherBookmarksReordered
     }
-
-    /// Duplicates whose title or URL contains `query` (case-insensitive).
-    /// An empty or whitespace-only query matches everything.
-    func duplicates(matching query: String) -> [DuplicateRemoval] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return duplicates }
-        return duplicates.filter {
-            $0.title.localizedCaseInsensitiveContains(query)
-                || $0.url.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    func recentAdditions(matching query: String) -> [FolderMove] { Self.filter(recentAdditions, matching: query) }
-    func recentEvictions(matching query: String) -> [FolderMove] { Self.filter(recentEvictions, matching: query) }
-    func recentItems(matching query: String) -> [CuratedFolderItem] { Self.filter(recentItems, matching: query) }
-
-    func routineItems(matching query: String) -> [CuratedFolderItem] { Self.filter(routineItems, matching: query) }
-    func routineEvictions(matching query: String) -> [FolderMove] { Self.filter(routineEvictions, matching: query) }
-
-    private static func filter(_ moves: [FolderMove], matching query: String) -> [FolderMove] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return moves }
-        return moves.filter {
-            $0.title.localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    private static func filter(_ items: [CuratedFolderItem], matching query: String) -> [CuratedFolderItem] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return items }
-        return items.filter {
-            $0.title.localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    /// Human-readable description of what applying this plan will do, for
-    /// the apply confirmation dialog. Omits clauses that made no change.
-    var confirmationSummary: String {
-        var clauses: [String] = []
-        if !duplicates.isEmpty { clauses.append("removes \(duplicates.count) duplicates") }
-        if !recentAdditions.isEmpty || !recentEvictions.isEmpty {
-            clauses.append("updates Recent (\(recentAdditions.count) added, \(recentEvictions.count) moved out)")
-        } else if recentReordered {
-            clauses.append("sorts Recent")
-        }
-        if !routineAdditions.isEmpty || !routineEvictions.isEmpty {
-            clauses.append("updates Routine (\(routineAdditions.count) added, \(routineEvictions.count) moved out)")
-        }
-        if otherBookmarksReordered { clauses.append("sorts Other Bookmarks alphabetically") }
-        let joined = clauses.isEmpty ? "makes no changes" : clauses.joined(separator: ", ")
-        let sentence = joined.prefix(1).uppercased() + joined.dropFirst() + "."
-        return "\(sentence) The extension applies the changes while Chrome runs, so sync picks them up like ordinary edits. A snapshot of the current tree is saved first. Undo is not available for extension formatting yet."
-    }
 }
 
 /// Folders Maruko manages. Must already exist somewhere in the user's
@@ -168,43 +117,57 @@ nonisolated enum BookmarkTreeFormatter {
         return missing
     }
 
-    /// Removes URL nodes whose normalized URL already appeared earlier in a
-    /// depth-first walk of the roots (bookmark bar first). Folders are never
-    /// removed, even when emptied.
-    static func removeDuplicates(in roots: [BookmarkNode], excluding managed: [BookmarkNode] = []) -> [DuplicateRemoval] {
-        var keptPathsByURL: [String: String] = [:]
+    /// Removes URL nodes that share a normalized URL, keeping one copy: the
+    /// one picked in `choices`, else the first in a depth-first walk of the
+    /// roots (bookmark bar first). Folders are never removed, even when
+    /// emptied.
+    static func removeDuplicates(
+        in roots: [BookmarkNode],
+        excluding managed: [BookmarkNode] = [],
+        choices: PlanChoices = PlanChoices()
+    ) -> [DuplicateRemoval] {
+        func key(_ node: BookmarkNode) -> String? {
+            guard node.kind == .url else { return nil }
+            let key = node.normalizedURL ?? node.url ?? ""
+            return key.isEmpty || choices.skippedDuplicates.contains(key) ? nil : key
+        }
+        func walk(_ folder: BookmarkNode, path: String, visit: (BookmarkNode, String) -> Void) {
+            if !managed.contains(where: { $0 === folder }) { visit(folder, path) }
+            for child in folder.children where child.kind == .folder {
+                walk(child, path: "\(path) / \(child.title)", visit: visit)
+            }
+        }
+
+        // A stale pick matches nothing, so the first copy stays.
+        var kept: [String: (node: BookmarkNode, path: String)] = [:]
+        for root in roots {
+            walk(root, path: root.title) { folder, path in
+                for child in folder.children {
+                    guard let key = key(child) else { continue }
+                    let isPick = choices.keepers[key].map { $0 == child.raw["id"] as? String } ?? false
+                    if kept[key] == nil || isPick { kept[key] = (child, path) }
+                }
+            }
+        }
+
         var removals: [DuplicateRemoval] = []
-
-        func walk(_ folder: BookmarkNode, path: String) {
-            let protected = managed.contains { $0 === folder }
-            folder.children.removeAll { child in
-                guard !protected, child.kind == .url else { return false }
-                let key = child.normalizedURL ?? child.url ?? ""
-                guard !key.isEmpty else { return false }
-
-                if let keptPath = keptPathsByURL[key] {
+        for root in roots {
+            walk(root, path: root.title) { folder, path in
+                folder.children.removeAll { child in
+                    guard let key = key(child), let keeper = kept[key], keeper.node !== child else { return false }
                     removals.append(
                         DuplicateRemoval(
                             title: child.title,
                             url: child.url ?? "",
                             folderPath: path,
-                            keptFolderPath: keptPath,
-                            nodeID: child.raw["id"] as? String
+                            keptFolderPath: keeper.path,
+                            nodeID: child.raw["id"] as? String,
+                            keptNodeID: keeper.node.raw["id"] as? String
                         )
                     )
                     return true
                 }
-                keptPathsByURL[key] = path
-                return false
             }
-
-            for child in folder.children where child.kind == .folder {
-                walk(child, path: "\(path) / \(child.title)")
-            }
-        }
-
-        for root in roots {
-            walk(root, path: root.title)
         }
         return removals
     }
@@ -215,7 +178,8 @@ nonisolated enum BookmarkTreeFormatter {
         options: FormatOptions = .default,
         now: Date = Date(),
         calendar: Calendar = .current,
-        historyComplete: Bool = true
+        historyComplete: Bool = true,
+        choices: PlanChoices = PlanChoices()
     ) -> FormatPlan {
         // Give direct bar bookmarks priority even if Chrome sends Other first.
         let bars = trees.filter { $0.rootKey == "bookmark_bar" }.map(\.node)
@@ -224,7 +188,7 @@ nonisolated enum BookmarkTreeFormatter {
         let recent = findNamedFolder("Recent", in: trees)
         let routine = findNamedFolder("Routine", in: trees)
         let managed = [recent, routine].compactMap { $0 }
-        let duplicates = options.removeDuplicates ? removeDuplicates(in: roots, excluding: managed) : []
+        let duplicates = options.removeDuplicates ? removeDuplicates(in: roots, excluding: managed, choices: choices) : []
         let other = trees.first { $0.rootKey == "other" }?.node
         var originals: [String: BookmarkNode] = [:]
         var sources: [String: BookmarkNode] = [:]
@@ -280,6 +244,10 @@ nonisolated enum BookmarkTreeFormatter {
             var remaining: [BookmarkNode] = []
             for node in target.children {
                 guard let key = node.normalizedURL else { remaining.append(node); continue }
+                if let id = node.raw["id"] as? String, choices.skippedEvictions.contains(id) {
+                    remaining.append(node)
+                    continue
+                }
                 if wanted.contains(key), retained[key] == nil {
                     retained[key] = node
                     remaining.append(node)
@@ -307,7 +275,8 @@ nonisolated enum BookmarkTreeFormatter {
                     nodeID: node.raw["id"] as? String, toFolderID: rescue ? other.raw["id"] as? String : nil))
             }
             var ordered: [BookmarkNode] = []
-            for key in keys {
+            let skipped = choices.skippedAdditions[target === recent ? .recent : .routine] ?? []
+            for key in keys where retained[key] != nil || !skipped.contains(key) {
                 let source = sources[key]!
                 let reason = target === routine ? metrics[key]!.reason
                     : "Last opened \(visits[key]!.lastVisitedAt.formatted(date: .abbreviated, time: .shortened))"
@@ -327,8 +296,9 @@ nonisolated enum BookmarkTreeFormatter {
                 changes.items.append(CuratedFolderItem(title: node.title, url: node.url!,
                     reason: "\(action) \(target.title) · \(reason)", nodeID: node.raw["id"] as? String))
             }
-            if target === recent {
-                let final = ordered + remaining.filter { $0.normalizedURL == nil }
+            if target === recent, choices.sortsRecent {
+                let placed = Set(ordered.map(ObjectIdentifier.init))
+                let final = ordered + remaining.filter { !placed.contains(ObjectIdentifier($0)) }
                 changes.reordered = final.map(ObjectIdentifier.init) != remaining.map(ObjectIdentifier.init)
                 target.children = final
             } else {
@@ -340,7 +310,7 @@ nonisolated enum BookmarkTreeFormatter {
         let fresh = apply(recent, keys: latest)
         let familiar = apply(routine, keys: selected)
         let before = other.children.map(\.title)
-        other.children.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        if choices.sortsOther { other.children.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending } }
         return FormatPlan(duplicates: duplicates, recentAdditions: fresh.additions, recentEvictions: fresh.evictions,
             recentItems: fresh.items, recentReordered: fresh.reordered,
             otherBookmarksReordered: before != other.children.map(\.title), totalBookmarks: bookmarks,

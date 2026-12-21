@@ -8,10 +8,13 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Toggle("Remove Duplicates", isOn: $extensionStore.formatOptions.removeDuplicates)
+            Toggle(isOn: $extensionStore.formatOptions.removeDuplicates) {
+                Text("Find duplicates")
+                Text("Matching bookmarks inside Recent and Routine are handled separately.")
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 380)
+        .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
     }
 }

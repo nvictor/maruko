@@ -70,6 +70,8 @@ nonisolated enum ExtensionServerEvent: Sendable {
     /// Any authenticated request arrived. The extension is paired.
     case paired
     case sessionReceived(sessionId: String, payload: ExtensionSessionPayload, rawBody: Data)
+    /// The extension picked up the confirmed ops.
+    case applyStarted(sessionId: String)
     case resultReceived(sessionId: String, result: ExtensionApplyResult)
 }
 
@@ -222,22 +224,24 @@ nonisolated final class ExtensionSessionStore: @unchecked Sendable {
 
     private func sessionStatus(id: String) -> HTTPResponse {
         lock.lock()
-        defer { lock.unlock() }
         guard var current = session, current.id == id else {
+            lock.unlock()
             return .error(404, "Unknown or superseded session.")
         }
 
         // First poll that sees the ops flips the session to applying; the
         // ops stay in the response so a reopened popup can resume.
-        if current.phase == .opsReady {
+        let started = current.phase == .opsReady
+        if started {
             current.phase = .applying
             session = current
         }
+        lock.unlock()
 
-        let includeOps = current.phase == .applying
+        if started { emit(.applyStarted(sessionId: id)) }
         return .json(200, SessionStatusResponse(
             status: current.phase,
-            ops: includeOps ? current.ops : nil
+            ops: current.phase == .applying ? current.ops : nil
         ))
     }
 

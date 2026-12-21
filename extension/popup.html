@@ -1,31 +1,30 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
+  <title>Maruko</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <h1>Maruko</h1>
+  <header>
+    <h1>Maruko</h1>
+    <span id="connection" class="connection">Connecting…</span>
+  </header>
 
   <section id="pairing-section" hidden>
-    <p>Paste the pairing code shown in the Maruko app:</p>
-    <div class="row">
-      <input id="pairing-input" type="text" placeholder="38765-…" spellcheck="false">
-      <button id="pairing-save">Save</button>
-    </div>
+    <label for="pairing-input">Paste the pairing code from Maruko on your Mac.</label>
+    <input id="pairing-input" type="text" placeholder="Pairing code" spellcheck="false" autocomplete="off">
+    <button id="pairing-save" type="button" class="primary">Connect</button>
   </section>
 
   <section id="main-section" hidden>
-    <button id="send" class="primary">Send Bookmarks</button>
-    <p id="hint" class="hint">Sends this profile's bookmarks and recent history to Maruko for analysis. Nothing changes until you confirm in the app.</p>
+    <button id="send" type="button" class="primary">Scan Bookmarks</button>
   </section>
 
-  <p id="status" class="status"></p>
-  <p id="keep-open" class="warning" hidden>Applying changes. Keep this popup open.</p>
+  <progress id="progress" max="1" aria-label="Progress" hidden></progress>
+  <p id="status" class="status" role="status"></p>
 
-  <footer>
-    <a id="repair" href="#">Re-pair with Maruko</a>
-  </footer>
+  <button id="repair" type="button" class="link" hidden>Pair Again…</button>
 
   <script src="popup.js"></script>
 </body>

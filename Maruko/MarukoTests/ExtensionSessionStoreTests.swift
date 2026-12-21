@@ -116,7 +116,14 @@ struct ExtensionSessionStoreTests {
 
         store.markAwaitingConfirmation(sessionId: id)
         store.confirm(sessionId: id, ops: BookmarkOps())
+        // Only the first poll that sees the ops announces the start.
         _ = store.handle(request: get("/session/\(id)"))
+        _ = store.handle(request: get("/session/\(id)"))
+        guard case .applyStarted(let startedId) = await skippingPaired(&iterator) else {
+            Issue.record("Expected .applyStarted")
+            return
+        }
+        #expect(startedId == id)
         let result = """
         {"ok": false, "counts": {"deleted": 0, "retitled": 0, "moved": 0}, "errors": [{"op": "delete", "id": "9", "message": "gone"}]}
         """

@@ -22,13 +22,14 @@ final class ExtensionFormatStore: ObservableObject {
     }
 
     /// UI-facing phase; `waitingForSession` covers "server up, nothing sent
-    /// yet" and `waitingForExtension` covers opsReady/applying.
+    /// yet" and `waitingForExtension` lasts until the popup picks up the ops.
     enum Phase: Equatable {
         case waitingForSession
         case analyzing
         case missingRequiredFolders
         case awaitingConfirmation
         case waitingForExtension
+        case applying
         case applied
         case failed
     }
@@ -38,6 +39,12 @@ final class ExtensionFormatStore: ObservableObject {
     @Published private(set) var extensionConnected = false
     @Published private(set) var phase: Phase = .waitingForSession
     @Published private(set) var plan: FormatPlan?
+    @Published private(set) var outline = ChangeOutline()
+    /// The user's edits to the plan. Reset by every new scan.
+    @Published var choices = PlanChoices()
+    @Published private(set) var activity: [ActivityEntry] = []
+    /// Set when the user asked for a scan from the Mac side.
+    @Published private(set) var awaitingScan = false
     @Published private(set) var missingFolders: Set<RequiredFolder> = []
     @Published private(set) var resultSummary: String?
     @Published private(set) var installState: ExtensionInstaller.ExportState = .notExported
@@ -57,6 +64,9 @@ final class ExtensionFormatStore: ObservableObject {
     private static let pairingTokenKey = "maruko.extensionPairingToken"
     private static let hasPairedKey = "maruko.extensionHasPaired"
     private static let formatOptionsKey = "maruko.formatOptions"
+    private static let activityKey = "maruko.activity"
+    private static let maxActivityEntries = 50
+    private static let chromeBundleID = "com.google.Chrome"
 
     private let installer = ExtensionInstaller()
     private let snapshotWriter = ExtensionSnapshotWriter()
@@ -66,10 +76,12 @@ final class ExtensionFormatStore: ObservableObject {
     private var sessionStore: ExtensionSessionStore?
     private var eventTask: Task<Void, Never>?
     private var activeAnalysis: Task<(FormatPlan, BookmarkOps), Error>?
+    private var currentSnapshot: URL?
 
     private var currentSessionId: String?
     private var lastPayload: ExtensionSessionPayload?
-    private var pendingOps: BookmarkOps?
+    /// Fixed per scan so applying uses the same clock as the preview.
+    private var scanDate = Date()
 
     init() {
         extensionConnected = UserDefaults.standard.bool(forKey: Self.hasPairedKey)
@@ -79,6 +91,31 @@ final class ExtensionFormatStore: ObservableObject {
         } else {
             formatOptions = .default
         }
+        if let data = UserDefaults.standard.data(forKey: Self.activityKey),
+           let entries = try? JSONDecoder().decode([ActivityEntry].self, from: data) {
+            activity = entries
+        }
+    }
+
+    // MARK: - Review
+
+    var canApply: Bool {
+        phase == .awaitingConfirmation && choices.count(in: outline.changes) > 0
+    }
+
+    /// The scan itself starts in the extension popup, the only place with
+    /// access to chrome.bookmarks.
+    func requestScan() {
+        awaitingScan = true
+        openChrome()
+    }
+
+    func openChrome() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.chromeBundleID) else {
+            errorMessage = "Google Chrome is not installed."
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: .init())
     }
 
     // MARK: - Server lifecycle
@@ -137,27 +174,48 @@ final class ExtensionFormatStore: ObservableObject {
                 UserDefaults.standard.set(true, forKey: Self.hasPairedKey)
             }
         case .sessionReceived(let sessionId, let payload, let rawBody):
+            currentSnapshot = nil
             do {
                 var snapshot = try JSONSerialization.jsonObject(with: rawBody) as? [String: Any] ?? [:]
                 snapshot.removeValue(forKey: "history")
                 snapshot.removeValue(forKey: "historyComplete")
                 snapshot.removeValue(forKey: "collectedAt")
-                try snapshotWriter.save(JSONSerialization.data(withJSONObject: snapshot), browser: payload.browser ?? "chrome")
+                currentSnapshot = try snapshotWriter.save(JSONSerialization.data(withJSONObject: snapshot), browser: payload.browser ?? "chrome")
             } catch {
                 logger.error("Snapshot failed: \(error.localizedDescription, privacy: .public)")
             }
+            awaitingScan = false
+            choices = PlanChoices()
+            scanDate = payload.collectedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
             beginAnalysis(sessionId: sessionId, payload: payload)
+        case .applyStarted(let sessionId):
+            guard sessionId == currentSessionId else { return }
+            phase = .applying
         case .resultReceived(let sessionId, let result):
             guard sessionId == currentSessionId else { return }
             phase = result.ok ? .applied : .failed
             resultSummary = Self.summary(for: result)
+            record(result)
         }
     }
 
+    private func record(_ result: ExtensionApplyResult) {
+        let entry = ActivityEntry(
+            date: Date(),
+            removed: result.counts.deleted,
+            created: result.counts.created ?? 0,
+            moved: result.counts.moved,
+            failures: result.errors.count,
+            snapshot: currentSnapshot
+        )
+        activity = Array(([entry] + activity).prefix(Self.maxActivityEntries))
+        UserDefaults.standard.set(try? JSONEncoder().encode(activity), forKey: Self.activityKey)
+    }
+
     private static func summary(for result: ExtensionApplyResult) -> String {
-        var text = "Removed \(result.counts.deleted) bookmarks, created \(result.counts.created ?? 0) copies, moved \(result.counts.moved) bookmarks."
-        if !result.errors.isEmpty {
-            text += " \(result.errors.count) operations failed. See the extension popup for details."
+        var text = "Removed \(result.counts.deleted), added \(result.counts.created ?? 0), moved \(result.counts.moved)."
+        if let first = result.errors.first {
+            text += " \(result.errors.count) failed: \(first.message)"
         }
         return text
     }
@@ -168,51 +226,24 @@ final class ExtensionFormatStore: ObservableObject {
         activeAnalysis?.cancel()
         currentSessionId = sessionId
         lastPayload = payload
-        pendingOps = nil
         plan = nil
+        outline = ChangeOutline()
         missingFolders = []
         resultSummary = nil
         statusMessage = nil
         errorMessage = nil
         phase = .analyzing
 
-        let options = formatOptions
-
-        let work = Task.detached(priority: .userInitiated) { () -> (FormatPlan, BookmarkOps) in
-            let now = payload.collectedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
-            let recentVisits = ExtensionHistoryMapper.recentVisits(
-                history: payload.history ?? [],
-                cutoff: now.addingTimeInterval(-Double(FormatOptions.recencyWindowDays) * 86400)
-            )
-
-            let rooted = try ChromeBookmarkTreeAdapter.adapt(tree: payload.tree)
-            let originalOrders = ChromeBookmarkTreeAdapter.childOrders(tree: payload.tree)
-            let trees = rooted.map { (rootKey: $0.rootKey, node: $0.node) }
-
-            let missing = BookmarkTreeFormatter.missingRequiredFolders(in: trees)
-            guard missing.isEmpty else { throw AnalysisError.missingRequiredFolders(missing) }
-
-            let plan = BookmarkTreeFormatter.curateTree(
-                trees: trees,
-                recentVisits: recentVisits,
-                options: options, now: now, historyComplete: payload.hasCompleteHistory
-            )
-            let ops = ChromeOpListBuilder.makeOps(
-                originalChildOrders: originalOrders,
-                formattedTrees: rooted,
-                plan: plan
-            )
-            return (plan, ops)
-        }
+        let work = Self.analyze(payload, options: formatOptions, choices: PlanChoices(), now: scanDate)
         activeAnalysis = work
 
         Task {
             defer { activeAnalysis = nil }
             do {
-                let (plan, ops) = try await work.value
+                let (plan, _) = try await work.value
                 guard currentSessionId == sessionId else { return }
                 self.plan = plan
-                pendingOps = ops
+                outline = ChangeOutline(plan: plan)
                 phase = .awaitingConfirmation
                 sessionStore?.markAwaitingConfirmation(sessionId: sessionId)
                 logger.info("Analyzed extension session: \(plan.totalBookmarks) bookmarks, \(plan.duplicates.count) duplicates")
@@ -231,6 +262,40 @@ final class ExtensionFormatStore: ObservableObject {
                 guard currentSessionId == sessionId else { return }
                 failSession(sessionId, message: error.localizedDescription)
             }
+        }
+    }
+
+    private static func analyze(
+        _ payload: ExtensionSessionPayload,
+        options: FormatOptions,
+        choices: PlanChoices,
+        now: Date
+    ) -> Task<(FormatPlan, BookmarkOps), Error> {
+        Task.detached(priority: .userInitiated) {
+            let recentVisits = ExtensionHistoryMapper.recentVisits(
+                history: payload.history ?? [],
+                cutoff: now.addingTimeInterval(-Double(FormatOptions.recencyWindowDays) * 86400)
+            )
+
+            let rooted = try ChromeBookmarkTreeAdapter.adapt(tree: payload.tree)
+            let originalOrders = ChromeBookmarkTreeAdapter.childOrders(tree: payload.tree)
+            let trees = rooted.map { (rootKey: $0.rootKey, node: $0.node) }
+
+            let missing = BookmarkTreeFormatter.missingRequiredFolders(in: trees)
+            guard missing.isEmpty else { throw AnalysisError.missingRequiredFolders(missing) }
+
+            let plan = BookmarkTreeFormatter.curateTree(
+                trees: trees,
+                recentVisits: recentVisits,
+                options: options, now: now, historyComplete: payload.hasCompleteHistory,
+                choices: choices
+            )
+            let ops = ChromeOpListBuilder.makeOps(
+                originalChildOrders: originalOrders,
+                formattedTrees: rooted,
+                plan: plan
+            )
+            return (plan, ops)
         }
     }
 
@@ -257,12 +322,22 @@ final class ExtensionFormatStore: ObservableObject {
 
     // MARK: - Confirmation
 
+    /// Rebuilds the plan with the user's choices, then parks the resulting
+    /// ops for the extension.
     func confirm() {
-        guard phase == .awaitingConfirmation,
-              let sessionId = currentSessionId,
-              let pendingOps else { return }
-        sessionStore?.confirm(sessionId: sessionId, ops: pendingOps)
+        guard canApply, let sessionId = currentSessionId, let payload = lastPayload else { return }
         phase = .waitingForExtension
+        let work = Self.analyze(payload, options: formatOptions, choices: choices, now: scanDate)
+        Task {
+            do {
+                let (_, ops) = try await work.value
+                guard currentSessionId == sessionId else { return }
+                sessionStore?.confirm(sessionId: sessionId, ops: ops)
+            } catch {
+                guard currentSessionId == sessionId else { return }
+                failSession(sessionId, message: error.localizedDescription)
+            }
+        }
     }
 
     // MARK: - Installer

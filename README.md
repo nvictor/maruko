@@ -9,7 +9,8 @@ Maruko is a macOS app that cleans up your Chrome bookmarks. It works together wi
 - Removes duplicate bookmarks.
 - **Recent** shows up to 20 bookmarked URLs opened in the last 30 days, newest first.
 - **Routine** shows up to 20 regular destinations. It keeps your Chrome order and appends newcomers.
-- Previews every change and applies it only after you confirm.
+- Lists every change for review. Leave any of them out, or pick which copy of a duplicate to keep.
+- Applies changes only after you confirm.
 - Setup is a one-time pairing with the companion extension. See [Extension setup](docs/extension-setup.md).
 
 Requires macOS 26.0 or later and Apple Silicon.

@@ -13,9 +13,9 @@ const els = {
   pairingSave: document.getElementById("pairing-save"),
   mainSection: document.getElementById("main-section"),
   send: document.getElementById("send"),
-  hint: document.getElementById("hint"),
+  connection: document.getElementById("connection"),
   status: document.getElementById("status"),
-  keepOpen: document.getElementById("keep-open"),
+  progress: document.getElementById("progress"),
   repair: document.getElementById("repair"),
 };
 
@@ -66,14 +66,47 @@ function setStatus(text, kind) {
   els.status.className = "status" + (kind ? " " + kind : "");
 }
 
+function setConnection(text, kind) {
+  els.connection.textContent = text;
+  els.connection.className = "connection" + (kind ? " " + kind : "");
+}
+
+// "busy" shows an indeterminate bar, a fraction shows how far along it is.
+function setProgress(value) {
+  els.progress.hidden = value === undefined;
+  if (typeof value === "number") {
+    els.progress.value = value;
+  } else if (value === "busy") {
+    els.progress.removeAttribute("value");
+  }
+}
+
 function showPairing() {
   els.pairingSection.hidden = false;
   els.mainSection.hidden = true;
+  els.repair.hidden = true;
+  setConnection("Not paired");
 }
 
 function showMain() {
   els.pairingSection.hidden = true;
   els.mainSection.hidden = false;
+  els.repair.hidden = false;
+}
+
+// The one action, ready to use again.
+function setIdle(text, kind) {
+  setProgress();
+  els.send.disabled = false;
+  els.repair.disabled = false;
+  setStatus(text, kind);
+}
+
+function setBusy(text) {
+  setProgress("busy");
+  els.send.disabled = true;
+  els.repair.disabled = true;
+  setStatus(text);
 }
 
 // --- Maruko API -------------------------------------------------------
@@ -90,6 +123,9 @@ async function api(method, path, body) {
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+  }).catch(() => {
+    setConnection("Not connected", "error");
+    throw new Error("Open Maruko on this Mac, then try again.");
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -120,13 +156,14 @@ async function savePairing() {
     await ping();
   } catch (error) {
     pairing = null;
-    setStatus(`Could not reach Maruko: ${error.message} Is the app open on the Chrome Extension screen?`, "error");
+    setStatus(error.message, "error");
     return;
   }
 
   await chrome.storage.local.set({ pairing });
-  setStatus("Connected to Maruko.", "ok");
   showMain();
+  setConnection("Connected", "ok");
+  setIdle("Ready to scan.");
 }
 
 // --- Send -------------------------------------------------------------
@@ -231,19 +268,19 @@ async function treeDigest(tree) {
 }
 
 async function sendBookmarks() {
-  els.send.disabled = true;
-  setStatus("Collecting bookmarks…");
+  stopPolling();
+  setBusy("Reading bookmarks…");
   try {
     const info = await api("GET", "/ping");
-    if (!info.managedCopies) throw new Error("Update Maruko before sending bookmarks.");
+    if (!info.managedCopies) throw new Error("Update Maruko before scanning.");
+    setConnection("Connected", "ok");
     const payload = await collectPayload();
-    setStatus("Sending to Maruko…");
+    setBusy("Sending to Maruko…");
     const { sessionId } = await api("POST", "/session", payload);
     await chrome.storage.local.set({ sessionId, digest: await treeDigest(payload.tree) });
     startPolling(sessionId);
   } catch (error) {
-    setStatus(error.message, "error");
-    els.send.disabled = false;
+    setIdle(error.message, "error");
   }
 }
 
@@ -253,8 +290,7 @@ function startPolling(sessionId) {
   stopPolling();
   const tick = () => poll(sessionId).catch((error) => {
     stopPolling();
-    setStatus(error.message, "error");
-    els.send.disabled = false;
+    setIdle(error.message, "error");
   });
   pollTimer = setInterval(tick, POLL_INTERVAL_MS);
   tick();
@@ -270,15 +306,15 @@ function stopPolling() {
 async function poll(sessionId) {
   if (applying) return;
   const { status, ops } = await api("GET", `/session/${sessionId}`);
+  // A new scan started while this answer was on its way.
+  if (!pollTimer) return;
 
   switch (status) {
     case "analyzing":
-      els.send.disabled = true;
-      setStatus("Maruko is analyzing…");
+      setBusy("Checking bookmarks…");
       break;
     case "awaitingConfirmation":
-      els.send.disabled = true;
-      setStatus("Review the plan in Maruko and click Apply via Extension.");
+      setIdle("Review the changes in Maruko, then come back here to apply them.");
       break;
     case "opsReady":
     case "applying":
@@ -286,42 +322,39 @@ async function poll(sessionId) {
         stopPolling();
         await applyAndReport(sessionId, ops);
       } else {
-        els.send.disabled = true;
-        setStatus("Waiting for Maruko to send the operations…");
+        setBusy("Waiting for Maruko…");
       }
       break;
     case "applied":
       stopPolling();
       await chrome.storage.local.remove(["sessionId", "digest"]);
-      els.send.disabled = false;
-      setStatus("Done. Bookmarks formatted.", "ok");
+      setIdle("Changes applied.", "ok");
       break;
     case "failed":
     case "cancelled":
       stopPolling();
       await chrome.storage.local.remove(["sessionId", "digest"]);
-      els.send.disabled = false;
-      setStatus(status === "failed" ? "Maruko reported a failure." : "Cancelled in Maruko.", status === "failed" ? "error" : "");
+      if (status === "failed") setIdle("Maruko could not finish. Open it for details.", "error");
+      else setIdle("Cancelled in Maruko.");
       break;
   }
 }
 
 async function applyAndReport(sessionId, ops) {
   applying = true;
-  els.send.disabled = true;
-  els.keepOpen.hidden = false;
+  setBusy("Applying changes…");
   try {
     const { digest } = await chrome.storage.local.get("digest");
     if (!digest || digest !== await treeDigest(await chrome.bookmarks.getTree())) {
-      throw new Error("Bookmarks changed since preview. Send bookmarks again.");
+      throw new Error("Bookmarks changed since the scan. Scan again.");
     }
     const result = await applyOps(ops);
     await api("POST", `/session/${sessionId}/result`, result);
     await chrome.storage.local.remove(["sessionId", "digest"]);
     if (result.ok) {
-      setStatus("Done. Bookmarks formatted.", "ok");
+      setIdle("Changes applied.", "ok");
     } else {
-      setStatus(`Finished with ${result.errors.length} errors: ${result.errors[0].message}`, "error");
+      setIdle(`${result.errors.length} changes failed: ${result.errors[0].message}`, "error");
     }
   } catch (error) {
     const message = String(error.message || error);
@@ -331,11 +364,9 @@ async function applyAndReport(sessionId, ops) {
     } catch {
       // Keep the session id so reopening the popup can try to report or apply again.
     }
-    setStatus(`Applying failed: ${message}`, "error");
+    setIdle(message, "error");
   } finally {
     applying = false;
-    els.keepOpen.hidden = true;
-    els.send.disabled = false;
   }
 }
 
@@ -345,10 +376,12 @@ async function applyOps(ops) {
   const creates = ops.creates ?? [];
   const total = creates.length + ops.deletes.length + ops.retitles.length + ops.moves.length + ops.reorders.length;
   let done = 0;
-  const progress = () => setStatus(`Applying ${++done} of ${total}…`);
+  const progress = () => {
+    setProgress(++done / total);
+    setStatus(`Applying ${done} of ${total}. Keep this window open.`);
+  };
 
   for (const id of ops.deletes) {
-    setStatus(`Deleting bookmark ${done + 1} of ${total}…`);
     try {
       await chromeCall("Delete bookmark", chrome.bookmarks.remove, id);
       counts.deleted++;
@@ -359,7 +392,6 @@ async function applyOps(ops) {
   }
 
   for (const { id, title } of ops.retitles) {
-    setStatus(`Renaming bookmark ${done + 1} of ${total}…`);
     try {
       await chromeCall("Rename bookmark", chrome.bookmarks.update, id, { title });
       counts.retitled++;
@@ -373,7 +405,6 @@ async function applyOps(ops) {
   // folder's already-existing children, so a bookmark relocated here needs
   // to have landed in its destination folder first.
   for (const { id, toFolderId } of ops.moves) {
-    setStatus(`Moving bookmark ${done + 1} of ${total}…`);
     try {
       await chromeCall("Move bookmark", chrome.bookmarks.move, id, { parentId: toFolderId });
       counts.moved++;
@@ -384,8 +415,6 @@ async function applyOps(ops) {
   }
 
   for (const { folderId, orderedChildIds } of ops.reorders) {
-    const folderNumber = done + 1;
-    setStatus(`Reordering folder ${folderNumber} of ${total}…`);
     try {
       // Work against the live tree: ids may have vanished, and moving
       // within the same parent shifts indices, so update a local order model
@@ -399,7 +428,8 @@ async function applyOps(ops) {
       const order = existingChildren.map((child) => child.id);
       for (let i = 0; i < desired.length; i++) {
         if (i % 10 === 0 || i === desired.length - 1) {
-          setStatus(`Reordering folder ${folderNumber} of ${total}: ${i + 1} of ${desired.length}…`);
+          setProgress((done + (i + 1) / desired.length) / total);
+          setStatus(`Sorting ${i + 1} of ${desired.length}. Keep this window open.`);
         }
         const currentIndex = order.indexOf(desired[i]);
         if (currentIndex === -1) continue;
@@ -437,11 +467,11 @@ async function init() {
     if (event.key === "Enter") savePairing();
   });
   els.send.addEventListener("click", sendBookmarks);
-  els.repair.addEventListener("click", async (event) => {
-    event.preventDefault();
+  els.repair.addEventListener("click", async () => {
     await chrome.storage.local.remove(["pairing", "sessionId"]);
     pairing = null;
     stopPolling();
+    setProgress();
     setStatus("");
     showPairing();
   });
@@ -456,16 +486,18 @@ async function init() {
 
   try {
     await ping();
-  } catch {
-    setStatus("Maruko isn't reachable. Open the app and select Chrome Extension in its sidebar.", "error");
+  } catch (error) {
+    setConnection("Not connected", "error");
+    setStatus(error.message);
     return;
   }
+  setConnection("Connected", "ok");
 
   if (stored.sessionId) {
-    setStatus("Resuming…");
+    setBusy("Resuming…");
     startPolling(stored.sessionId);
   } else {
-    setStatus("Connected to Maruko.", "ok");
+    setStatus("Ready to scan.");
   }
 }
 

@@ -328,66 +328,6 @@ struct BookmarkTreeFormatterTests {
         #expect(plan.isEmpty == false) // dedup alone is still a change
     }
 
-    // MARK: - FormatPlan helpers
-
-    @Test func planFilterMatchesTitleAndURLCaseInsensitively() {
-        let plan = FormatPlan(
-            duplicates: [
-                DuplicateRemoval(title: "GitHub", url: "https://github.com/nvictor/maruko", folderPath: "Bar", keptFolderPath: "Bar"),
-                DuplicateRemoval(title: "", url: "https://docs.example.com/guide", folderPath: "Bar", keptFolderPath: "Bar"),
-            ],
-            recentAdditions: [], recentEvictions: [],
-            recentItems: [
-                CuratedFolderItem(title: "Chase", url: "https://chase.com/", reason: "12 visits in the last 30 days"),
-                CuratedFolderItem(title: "Geico", url: "https://geico.com/", reason: "3 visits in the last 30 days"),
-            ],
-            recentReordered: false,
-            otherBookmarksReordered: false,
-            totalBookmarks: 4, totalFolders: 1
-        )
-
-        #expect(plan.duplicates(matching: "").count == 2)
-        #expect(plan.recentItems(matching: "  ").count == 2)
-        #expect(plan.duplicates(matching: "GITHUB").map(\.title) == ["GitHub"])
-        #expect(plan.duplicates(matching: "docs.example").map(\.url) == ["https://docs.example.com/guide"])
-        #expect(plan.recentItems(matching: "chase").map(\.title) == ["Chase"])
-        #expect(plan.recentItems(matching: "visits").isEmpty) // filters by title/url, not reason
-        #expect(plan.duplicates(matching: "zzz").isEmpty)
-        #expect(plan.recentItems(matching: "zzz").isEmpty)
-    }
-
-    @Test func confirmationSummaryOmitsZeroClauses() {
-        let emptyPlan = FormatPlan(
-            duplicates: [],
-            recentAdditions: [], recentEvictions: [], recentItems: [], recentReordered: false,
-            otherBookmarksReordered: false,
-            totalBookmarks: 0, totalFolders: 0
-        )
-        #expect(emptyPlan.confirmationSummary.hasPrefix("Makes no changes."))
-
-        let fullPlan = FormatPlan(
-            duplicates: [DuplicateRemoval(title: "A", url: "https://a.example.com/", folderPath: "Bar", keptFolderPath: "Bar")],
-            recentAdditions: [FolderMove(title: "New", url: "https://new.example.com/", reason: "1 visit in the last 30 days")],
-            recentEvictions: [
-                FolderMove(title: "Old", url: "https://old.example.com/", reason: "Ranked outside the top 20 most visited"),
-            ],
-            recentItems: [], recentReordered: false,
-            otherBookmarksReordered: true,
-            totalBookmarks: 2, totalFolders: 1
-        )
-        let summary = fullPlan.confirmationSummary
-        #expect(summary.hasPrefix("Removes 1 duplicates, updates Recent (1 added, 1 moved out), sorts Other Bookmarks alphabetically."))
-
-        let reorderOnlyPlan = FormatPlan(
-            duplicates: [],
-            recentAdditions: [], recentEvictions: [], recentItems: [], recentReordered: true,
-            otherBookmarksReordered: false,
-            totalBookmarks: 3, totalFolders: 1
-        )
-        #expect(!reorderOnlyPlan.isEmpty)
-        #expect(reorderOnlyPlan.confirmationSummary.hasPrefix("Sorts Recent."))
-    }
-
     @Test func recentBoundaryAndTie() {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         let trees = baseTrees(otherChildren: ["b", "a", "c"].map {
